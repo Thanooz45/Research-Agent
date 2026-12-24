@@ -1,34 +1,277 @@
 # VerifyLens
 
-VerifyLens is a conversational research workspace for indexed corpora, claim-level verification, and inspectable citations.
+VerifyLens is an evidence-grounded research workspace. Ask questions about documents in a collection, receive a streamed Markdown answer, and inspect the verdict and citations for each extracted claim.
 
-## Local run
+The app includes a Next.js web client, a FastAPI API, a PostgreSQL database with pgvector, Redis, Gemini embeddings, Gemini/Groq generation, and an optional read-only MCP search integration.
 
-For native macOS setup and separate backend/frontend commands, follow [start.txt](start.txt). Set `GEMINI_API_KEY` for generation and 768-dimensional embeddings. `GROQ_API_KEY` is an optional generation fallback.
+## What you can do
 
-The default local bearer key is `local-dev-secret-change-me-32-chars`. Set a private `API_KEY_SECRET` for shared environments. Additional credentials can map to tenant IDs through `API_KEYS_JSON`, for example `{"tenant-one-key":"tenant-one"}`. Do not commit populated secrets. The web sidebar accepts a different key and saves it in browser local storage.
+- Create source collections (corpora) and upload PDF, TXT, or Markdown files.
+- Deduplicate identical uploads within a collection using a SHA-256 digest.
+- Parse documents, split text into page-aware overlapping chunks, and index 768-dimensional Gemini embeddings.
+- Ask questions against a selected collection using hybrid retrieval: PostgreSQL full-text search plus pgvector cosine similarity, combined with reciprocal rank fusion.
+- Optionally retrieve evidence through explicitly configured MCP tools.
+- Stream workflow stages, answer tokens, and claim verdicts to the browser using server-sent events (SSE).
+- See claims marked `supported`, `contradicted`, or `unverified`, including confidence, rationale, source title, page, quote, and citation details.
+- Retry an inconclusive search within a configured retry limit.
+- Review contradictory findings with a human decision: approve, retry with feedback, or reject.
+- Save thread messages, latest reports, audit runs, and LangGraph checkpoints in PostgreSQL so interrupted review can resume.
+- Browse recent threads and return to saved conversations.
+- Filter the claim ledger by verdict and expand citation details.
+- Cache MCP results in Redis and apply per-tenant, per-route, per-client-IP sliding-window limits.
 
-## MCP setup
+If no collection or MCP source is available, the web client explains that a source must be added before VerifyLens can verify a question. It does not invent a source-grounded answer without evidence.
 
-`MCP_SERVERS_JSON` is a JSON array of HTTP MCP servers and explicitly approved tools. Each `tools` entry includes a tool name and arguments; use `$QUERY` for the current search query. Example:
+## User flow and output
 
-```json
-[{"name":"research","url":"https://mcp.example.com/mcp","allowed_tools":["search"],"tools":[{"name":"search","arguments":{"query":"$QUERY"}}]}]
+1. Create a collection from **＋ Collection**.
+2. Select it and upload a PDF, TXT, or Markdown file (25 MB maximum by default).
+3. Wait until the document status is `indexed`.
+4. Ask a specific question about the document.
+5. Follow the workflow chips as the app rewrites the question, retrieves evidence, adjudicates claims, optionally retries or pauses for review, then synthesizes the answer.
+6. Inspect the claim ledger and expand citations to read source quotes. RAG citations include document and page metadata; MCP citations include a source URL.
+
+Example question:
+
+> Does the report say that 42 participants completed the study?
+
+The output contains a concise Markdown answer with citations such as `[C1]`, plus a structured claim ledger. A verdict can be `unverified` when the retrieved evidence is insufficient. The report also includes retry count, whether the retry budget was exhausted, token estimate, and latency.
+
+## Architecture
+
+```text
+Browser (Next.js)
+  ├── collection, document, thread, and claim-ledger UI
+  ├── Bearer-authenticated JSON requests
+  └── SSE client for workflow updates and answer tokens
+          │
+          ▼
+FastAPI (backend/app/main.py)
+  ├── authentication, CORS, upload validation, rate limits
+  ├── document parsing, chunking, embeddings, retrieval
+  └── LangGraph research workflow
+          ├── rewrite query and extract claims
+          ├── retrieve PostgreSQL/pgvector and optional MCP evidence
+          ├── adjudicate, retry, and human review
+          └── synthesize citation-constrained Markdown
+          │                         │
+          ▼                         ▼
+PostgreSQL + pgvector          Redis
+  ├── corpora/documents           ├── rate-limit counters
+  ├── chunks and embeddings       └── MCP result cache
+  ├── threads and audit reports
+  └── LangGraph checkpoints
+          │
+          ▼
+Gemini API (embeddings and generation); Groq generation fallback
 ```
 
-Tools must also be discoverable from `tools/list`. Calls use a per-tool 10-second limit and Redis cache. Configure only read-only tools.
+### Research workflow
 
-## Implemented path
+1. **Rewrite query** uses the latest conversation turns to form a standalone question and extract up to six claims.
+2. **Retrieve** embeds the question and searches the selected corpus. If enabled and configured, MCP tools run alongside RAG retrieval.
+3. **Adjudicate** evaluates each claim only against retrieved evidence and builds source citations. The citation gate removes unsupported citation references and prevents a RAG citation without document, page, and chunk metadata.
+4. **Retry routing** can refine the query and retrieve again when claims remain unverified, up to the configured retry cap.
+5. **Human review** pauses on contradicted claims. The user can approve, retry with feedback, or reject the run.
+6. **Synthesize** produces a streamed answer from the report and keeps only citation IDs present in the verdict ledger.
 
-- Tenant-key authenticated corpus, document, and thread routes.
-- PDF, Markdown, and text parsing, corpus deduplication, bounded page-aware chunking, Gemini embeddings, and PostgreSQL hybrid retrieval using full-text plus vector RRF.
-- Gemini generation with bounded transient retries and Groq fallback, evidence-only claim prompts, deterministic citation grounding, retry routing, and streamed answer deltas.
-- PostgreSQL-backed LangGraph checkpoints and resume decisions for contradiction review.
-- Redis sliding-window limits and MCP result cache; readiness checks cover Redis and PostgreSQL.
-- Three-pane responsive web client with corpus creation, upload status, recent threads, sanitized Markdown, SSE parsing, verdict filters, citation details, and review controls.
+## Repository layout
 
-## Checks and operational boundaries
+```text
+backend/
+  app/                 FastAPI routes, configuration, RAG, MCP, and graph workflow
+  app/db/migrations/   PostgreSQL and pgvector schema
+  tests/               Backend unit and contract tests
+  pyproject.toml       Python dependencies and Ruff/pytest settings
+frontend/
+  src/app/             Next.js app routes and styles
+  src/components/      Workspace, sidebar, streaming chat, and claim ledger
+  src/lib/              API and SSE clients
+evals/                  Golden fixture validation
+spec.md                 Full product and implementation specification
+start.txt               Direct native macOS setup and run steps
+.env.example            Safe configuration template; no provider credentials
+```
 
-Run `make api-test`, `make web-check`, and `make eval`. The golden eval command currently validates fixture shape only; the model quality thresholds from the spec still need a credentialed evaluation implementation. CI runs Ruff, mypy, pytest, ESLint, TypeScript, and the web build. The tagged deployment workflow builds and pushes immutable GHCR images; environment-specific database migration and service rollout steps still need to be connected to the target hosting environment. `deploy/nginx.conf` shows the TLS termination mount points and SSE proxy settings; replace its example hostname and mount real certificates.
+## Requirements
 
-The API currently uses one static credential from `API_KEY_SECRET` plus an optional key-to-tenant mapping in `API_KEYS_JSON`. For production, place credential issuance and rotation behind your identity system, use production-grade secret injection, and set explicit non-local CORS origins. LLM/provider keys and external MCP servers are required for those respective paths; local startup alone does not validate provider availability.
+- Python 3.12 or later (Python 3.13 works).
+- Node.js (Node 22 is used in CI).
+- PostgreSQL with the `vector` extension and Redis, either local or hosted.
+- A Gemini API key for Gemini generation and embeddings. A Groq key can provide generation fallback.
+
+The native local workflow does not require Docker. For the full macOS walkthrough, see [start.txt](start.txt).
+
+## Quick start
+
+### 1. Configure the root `.env`
+
+Copy `.env.example` to `.env`, then set provider keys and the database URLs. Never commit `.env`.
+
+For the Homebrew services installed by `start.txt`, use:
+
+```env
+DATABASE_URL=postgresql://verifylens:change_me@localhost:5432/verifylens
+REDIS_URL=redis://localhost:6379/0
+GEMINI_API_KEY=replace_with_your_gemini_api_key
+GROQ_API_KEY=replace_with_your_groq_api_key
+NEXT_PUBLIC_API_BASE_URL=http://localhost:8000
+```
+
+For hosted services, replace `DATABASE_URL` with the PostgreSQL connection string copied from your Neon project's **Connect** dialog. Use the Redis **TCP** connection string from Upstash in `REDIS_URL`; this app uses a Redis TCP client, not Upstash's REST URL/token pair. On startup, the API applies the schema and creates the `vector` extension, so the PostgreSQL role must have permission to do so.
+
+### 2. Start the backend
+
+From the repository root, run each command separately:
+
+```sh
+python3.13 -m venv .venv
+source .venv/bin/activate
+cd backend
+python -m pip install -e ".[dev]"
+python -m uvicorn app.main:app --reload --host 0.0.0.0 --port 8000
+```
+
+If `.venv` already exists, skip the virtual-environment creation command. The API applies its database schema at startup. Check readiness at <http://localhost:8000/readyz>.
+
+### 3. Start the frontend
+
+Open a second terminal at the repository root and run:
+
+```sh
+cd frontend
+npm install
+set -a
+source ../.env
+set +a
+npm run dev
+```
+
+Open <http://localhost:3000>. The browser uses the local app token automatically when the optional sidebar token field is blank. That token is separate from Gemini/Groq provider keys; provider credentials are read by the backend from `.env`.
+
+## Configuration reference
+
+All variables are read from the repository-root `.env` by the backend. `NEXT_PUBLIC_API_BASE_URL` is consumed by the frontend and is exposed to the browser by design. Other provider secrets stay in the backend environment.
+
+| Variable | Purpose | Default/example |
+| --- | --- | --- |
+| `APP_ENV` | Environment name; production enables stricter checks. | `development` |
+| `LOG_LEVEL` | API log level. | `INFO` |
+| `API_HOST`, `API_PORT` | Backend bind address and port. | `0.0.0.0`, `8000` |
+| `CORS_ORIGINS` | Explicit browser origins; dev also accepts localhost and private LAN origins. | `http://localhost:3000` |
+| `DATABASE_URL` | PostgreSQL URL, including Neon URLs. | Local URL above |
+| `REDIS_URL` | Redis TCP URL, including Upstash `rediss://` URLs. | Local URL above |
+| `API_KEY_SECRET` | VerifyLens API Bearer token, not a model-provider key. | Local-only development value in `.env.example` |
+| `API_KEYS_JSON` | Optional JSON map from additional Bearer keys to tenant IDs. | `{}` |
+| `LLM_PROVIDER` | Provider preference setting retained in config. Current router tries configured Gemini first and may fall back to Groq on transient/network failure. | `gemini` |
+| `GEMINI_API_KEY` | Gemini generation and embedding credential. | Required for embeddings |
+| `GEMINI_MODEL` | Gemini generation model ID. | `gemini-4-hydrogen` |
+| `GROQ_API_KEY` | Optional Groq generation fallback credential. | Empty |
+| `GROQ_MODEL` | Groq chat-completion model ID. | `openai/gpt-oss-120b` |
+| `EMBEDDING_MODEL` | Gemini embedding model ID. | `gemini-embedding-001` |
+| `MCP_SERVERS_JSON` | JSON configuration for approved MCP read-only tools. | `[]` |
+| `MCP_CACHE_TTL_SECONDS` | Lifetime for cached MCP tool results. | `1800` |
+| `LANGGRAPH_STRICT_MSGPACK` | LangGraph checkpoint serialization option. | `true` |
+| `MAX_GRAPH_RETRIES` | Maximum research retries, bounded from 0 through 3. | `1` |
+| `MAX_UPLOAD_MB` | Upload size limit. | `25` |
+| `MAX_DOCUMENT_CHUNKS` | Maximum chunks from a single upload. | `5000` |
+| `REQUEST_TIMEOUT_SECONDS` | Upper bound for a streamed research run/provider requests. | `90` |
+| `CHAT_RATE_LIMIT_PER_MINUTE` | Chat requests per tenant, route, and client IP. | `30` |
+| `UPLOAD_RATE_LIMIT_PER_MINUTE` | Upload requests per tenant, route, and client IP. | `10` |
+| `NEXT_PUBLIC_API_BASE_URL` | API URL used by the web client. | `http://localhost:8000` |
+
+The local `API_KEY_SECRET` is only a development convenience. Use a strong unique value and managed secret injection for shared or production environments. If `API_KEYS_JSON` is used, each key maps to a tenant ID, for example `{"tenant-one-key":"tenant-one"}`.
+
+## MCP search integration
+
+MCP is optional. With `MCP_SERVERS_JSON=[]`, only uploaded corpus documents are searched. To enable an MCP search server, list the endpoint and explicitly approved tool names. Tool names must be discoverable from `tools/list`; calls have a maximum 10-second timeout and results are cached in Redis.
+
+Example shape (replace with a server you trust):
+
+```json
+[
+  {
+    "name": "research",
+    "url": "https://mcp.example.com/mcp",
+    "allowed_tools": ["search"],
+    "tools": [
+      { "name": "search", "arguments": { "query": "$QUERY" } }
+    ]
+  }
+]
+```
+
+Configure read-only search tools only. The server output is treated as evidence data and is not allowed to override workflow instructions.
+
+## HTTP API
+
+API routes under `/api/v1` require `Authorization: Bearer <API_KEY_SECRET>` or a mapped key from `API_KEYS_JSON`. `/healthz`, `/readyz`, and FastAPI's `/docs` and `/openapi.json` are available without that application token.
+
+| Method | Path | Purpose |
+| --- | --- | --- |
+| `GET` | `/healthz` | Process liveness. |
+| `GET` | `/readyz` | PostgreSQL and Redis readiness. |
+| `GET` | `/api/v1/config` | Retry cap, MCP configured flag, and names of provider keys loaded (never returns key values). |
+| `POST` | `/api/v1/corpora` | Create a collection. |
+| `GET` | `/api/v1/corpora` | List tenant collections and document counts. |
+| `POST` | `/api/v1/docs` | Multipart document upload (`file`, `corpus_id`). |
+| `GET` | `/api/v1/docs?corpus_id=<uuid>` | List documents in a collection. |
+| `DELETE` | `/api/v1/docs/{doc_id}` | Delete a document and its chunks. |
+| `GET` | `/api/v1/threads` | List recent tenant threads. |
+| `GET` | `/api/v1/threads/{thread_id}` | Load thread, report, and pending review state. |
+| `POST` | `/api/v1/chat/stream` | Start a research run; returns SSE events. |
+| `POST` | `/api/v1/chat/resume` | Resume a checkpoint after a human review decision; returns SSE. |
+
+Chat request example:
+
+```json
+{
+  "thread_id": "thread-uuid-or-stable-id",
+  "message": "Does the document say 42 participants completed the study?",
+  "corpus_id": "collection-uuid",
+  "enable_mcp": true,
+  "max_retries": 1
+}
+```
+
+The stream emits `node_status`, `token`, `verdict`, `interrupt`, `report`, `done`, and `error` events as the workflow progresses. Resume requests accept `decision` as `approve`, `retry`, or `reject`, plus optional `feedback`.
+
+## Checks and development
+
+From the repository root:
+
+```sh
+make api-test
+make web-check
+make eval
+```
+
+The backend CI checks are:
+
+```sh
+cd backend
+ruff check app tests
+mypy app --ignore-missing-imports
+pytest tests
+```
+
+The frontend CI checks are ESLint, TypeScript, and a Next.js production build. `evals/run_evals.py` currently validates the golden fixture shape; model-quality thresholds from the spec still need a credentialed evaluation implementation.
+
+## Troubleshooting
+
+- **Browser says Backend offline:** check <http://localhost:8000/readyz>, then confirm `NEXT_PUBLIC_API_BASE_URL` points to the backend and restart both dev servers after editing `.env`. Development CORS allows localhost and private local-network origins; production must list exact trusted origins.
+- **401 or 403 from VerifyLens:** this is the app Bearer token, not Gemini. Leave the optional browser app-token field blank to use the local default, or enter the same value as `API_KEY_SECRET` if you changed it.
+- **Provider key missing:** check that `GEMINI_API_KEY` or `GROQ_API_KEY` is set in root `.env`, then restart the backend. `/api/v1/config` reports provider names only.
+- **Embedding/indexing error:** Gemini credentials are required for embeddings. Confirm the Gemini key and `EMBEDDING_MODEL` are valid and that outbound HTTPS is available.
+- **PostgreSQL/Redis readiness failure:** verify both connection URLs and credentials. For Upstash, use the TCP URL (usually `rediss://`), not the REST URL/token pair.
+- **`Corpus not found`:** select an existing collection owned by the current API tenant.
+- **Upload rejected:** accepted file extensions are `.pdf`, `.txt`, and `.md`; the MIME type must match and the file must be within `MAX_UPLOAD_MB`.
+- **Research timeout/provider failure:** check provider credentials and limits, reduce the question scope, and inspect backend logs using the request ID returned in the response headers.
+
+## Deployment and boundaries
+
+The tagged deployment workflow builds and pushes immutable GHCR images. Environment-specific database migration and service rollout steps still need to be connected to the target hosting environment. `deploy/nginx.conf` shows TLS termination mount points and SSE proxy settings; replace its example hostname and mount real certificates.
+
+The API currently uses a static application credential plus optional key-to-tenant mappings. Production deployments should put credential issuance and rotation behind an identity system, inject secrets through the hosting platform, use explicit CORS origins, enable TLS, and restrict MCP tools to trusted read-only endpoints.
+
+Source text is sent to Gemini for embeddings. The question, claims, and retrieved evidence are sent to the configured generation provider (Gemini first when configured, with Groq available as fallback under the router's failure rules). MCP queries are sent to configured MCP endpoints. Do not upload material you are not authorized to process with these external providers.
