@@ -1,6 +1,7 @@
 from app.graph.builder import retry_route
 from app.rag.verifier import citation_gate
-from app.schemas.contracts import ClaimVerdict,Citation
+from app.schemas.contracts import Citation, ClaimVerdict
+
 
 def test_retry_route_is_bounded():
     assert retry_route({"verdicts":[{"status":"unverified"}],"retry_count":1,"max_retries":1})=="synthesize"

@@ -1,7 +1,9 @@
 from __future__ import annotations
-from datetime import datetime, timezone
-from typing import Literal, Optional
+
+from datetime import UTC, datetime
+from typing import Literal
 from uuid import UUID
+
 from pydantic import BaseModel, Field, HttpUrl, model_validator
 
 SourceKind = Literal["rag", "mcp"]
@@ -11,12 +13,12 @@ class Citation(BaseModel):
     citation_id: str
     source_kind: SourceKind
     title: str
-    doc_id: Optional[str] = None
-    page: Optional[int] = Field(default=None, ge=1)
-    chunk_id: Optional[str] = None
-    source_url: Optional[HttpUrl] = None
+    doc_id: str | None = None
+    page: int | None = Field(default=None, ge=1)
+    chunk_id: str | None = None
+    source_url: HttpUrl | None = None
     quote: str = Field(min_length=1, max_length=1200)
-    retrieved_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
+    retrieved_at: datetime = Field(default_factory=lambda: datetime.now(UTC))
 
     @model_validator(mode="after")
     def source_fields(self):
@@ -47,15 +49,15 @@ class VerificationReport(BaseModel):
 class ChatRequest(BaseModel):
     thread_id: str = Field(min_length=8, max_length=128)
     message: str = Field(min_length=1, max_length=8000)
-    corpus_id: Optional[UUID] = None
+    corpus_id: UUID | None = None
     enable_mcp: bool = True
     max_retries: int = Field(default=1, ge=0, le=3)
 
 class ResumeRequest(BaseModel):
     thread_id: str = Field(min_length=8,max_length=128)
     decision: Literal["approve", "retry", "reject"]
-    feedback: Optional[str] = Field(default=None,max_length=2000)
+    feedback: str | None = Field(default=None,max_length=2000)
 
 class CorpusCreate(BaseModel):
     name: str = Field(min_length=1, max_length=200)
-    description: Optional[str] = Field(default=None,max_length=2000)
+    description: str | None = Field(default=None,max_length=2000)

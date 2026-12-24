@@ -1,7 +1,10 @@
 import time
 import uuid
+
 from fastapi import HTTPException, Request
+
 from app.db.postgres import cache
+
 
 async def enforce_rate_limit(request: Request, tenant: str, route: str, limit: int) -> None:
     now=time.time(); cutoff=now-60

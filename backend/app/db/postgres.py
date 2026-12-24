@@ -1,6 +1,8 @@
 from __future__ import annotations
+
 import asyncpg
 from redis.asyncio import Redis
+
 from app.config import settings
 
 pool: asyncpg.Pool | None = None

@@ -1,7 +1,11 @@
-import asyncio,json,logging
-from datetime import datetime,timezone
+import asyncio
+import json
+import logging
+from datetime import UTC, datetime
+
 import httpx
-from pydantic import AnyHttpUrl,TypeAdapter,ValidationError
+from pydantic import AnyHttpUrl, TypeAdapter, ValidationError
+
 from app.config import settings
 from app.db.postgres import cache
 
@@ -11,7 +15,7 @@ _url_adapter=TypeAdapter(AnyHttpUrl)
 def configured_servers()->list[dict]:
     try: value=json.loads(settings.mcp_servers_json)
     except json.JSONDecodeError as exc: raise ValueError("MCP_SERVERS_JSON must be valid JSON") from exc
-    if not isinstance(value,list): raise ValueError("MCP_SERVERS_JSON must be a list")
+    if not isinstance(value,list): raise TypeError("MCP_SERVERS_JSON must be a list")
     if sum(len(server.get("tools",[])) for server in value if isinstance(server,dict))>32: raise ValueError("At most 32 MCP tools may be configured")
     for server in value:
         if not isinstance(server,dict) or not server.get("url") or not isinstance(server.get("allowed_tools",[]),list) or not isinstance(server.get("tools",[]),list):
@@ -80,9 +84,9 @@ async def retrieve(query:str)->tuple[list[dict],list[str]]:
                 url=item.get("url") or item.get("source_url"); text=item.get("text") or item.get("content") or item.get("snippet")
                 if not url or not text: continue
                 _url_adapter.validate_python(url)
-                evidence.append({"source_kind":"mcp","title":str(item.get("title") or url),"source_url":str(url),"content":str(text)[:10000],"retrieved_at":datetime.now(timezone.utc).isoformat()})
+                evidence.append({"source_kind":"mcp","title":str(item.get("title") or url),"source_url":str(url),"content":str(text)[:10000],"retrieved_at":datetime.now(UTC).isoformat()})
             return evidence,[]
-        except (httpx.HTTPError,asyncio.TimeoutError,ValueError,ValidationError,KeyError) as exc:
+        except (TimeoutError, httpx.HTTPError, ValueError, ValidationError, KeyError) as exc:
             return [],[f"{server.get('name',server['url'])}/{name}: {type(exc).__name__}"]
     tasks=[]
     for server in servers:

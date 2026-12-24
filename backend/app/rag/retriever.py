@@ -1,6 +1,9 @@
 from __future__ import annotations
+
 from uuid import UUID
+
 from app.db.postgres import db
+
 
 async def retrieve(corpus_id: str|UUID, query: str, limit: int = 6, embedding: list[float] | None = None) -> list[dict]:
     # Reciprocal rank fusion combines independently ranked lexical and vector results.

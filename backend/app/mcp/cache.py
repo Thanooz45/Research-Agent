@@ -1,6 +1,10 @@
-import hashlib, json
+import hashlib
+import json
+
 from redis.asyncio import Redis
+
 from app.config import settings
+
 
 def cache_key(tool_name: str, arguments: dict) -> str:
     canonical=json.dumps(arguments,sort_keys=True,separators=(",",":"))

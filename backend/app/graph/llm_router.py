@@ -2,7 +2,9 @@
 import asyncio
 import json
 import logging
+
 import httpx
+
 from app.config import settings
 
 logging.getLogger("httpx").setLevel(logging.WARNING)
@@ -56,6 +58,7 @@ async def generate_stream(prompt:str,system:str,emit)->tuple[str,str,int]:
         answer=""; tokens=0
         try:
             async with httpx.AsyncClient(timeout=settings.request_timeout_seconds) as client:
+                body: dict[str, object]
                 if provider=="gemini":
                     url=f"https://generativelanguage.googleapis.com/v1beta/models/{model}:streamGenerateContent?alt=sse"
                     body={"systemInstruction":{"parts":[{"text":system}]},"contents":[{"role":"user","parts":[{"text":prompt}]}],"generationConfig":{"temperature":0.1}}

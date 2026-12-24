@@ -1,17 +1,22 @@
 from __future__ import annotations
-import asyncio,json
+
+import asyncio
+import json
+from typing import Annotated, Any, TypedDict
 from uuid import UUID
-from typing import Annotated,Any,TypedDict
-from langgraph.graph import StateGraph,START,END
+
+from langgraph.config import get_stream_writer
+from langgraph.graph import END, START, StateGraph
 from langgraph.graph.message import add_messages
 from langgraph.types import interrupt
-from app.graph.llm_router import generate,generate_stream
-from langgraph.config import get_stream_writer
+
+from app.graph.llm_router import generate, generate_stream
+from app.mcp.client import retrieve as retrieve_mcp
 from app.rag.embeddings import embed
 from app.rag.retriever import retrieve
 from app.rag.verifier import citation_gate
-from app.mcp.client import retrieve as retrieve_mcp
-from app.schemas.contracts import Citation,ClaimVerdict
+from app.schemas.contracts import Citation, ClaimVerdict
+
 
 class ResearchState(TypedDict,total=False):
     messages: Annotated[list[dict[str,Any]],add_messages]

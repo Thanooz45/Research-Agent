@@ -1,5 +1,7 @@
 from io import BytesIO
+
 from pypdf import PdfReader
+
 
 def parse_document(filename: str, content: bytes) -> list[tuple[int, str]]:
     if filename.lower().endswith(".pdf"):

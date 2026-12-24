@@ -1,6 +1,8 @@
 import re
-from urllib.parse import urlsplit,urlunsplit
-from app.schemas.contracts import ClaimVerdict, Citation
+from urllib.parse import urlsplit, urlunsplit
+
+from app.schemas.contracts import Citation, ClaimVerdict
+
 
 def normalize(text: str) -> str: return " ".join(text.lower().split())
 

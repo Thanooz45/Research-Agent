@@ -1,6 +1,8 @@
 import pytest
 from pydantic import ValidationError
+
 from app.schemas.contracts import Citation, ClaimVerdict
+
 
 def test_rag_citation_requires_chunk_metadata():
     with pytest.raises(ValidationError):

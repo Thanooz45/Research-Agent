@@ -1,23 +1,47 @@
 from __future__ import annotations
-import asyncio, hashlib, json, logging, time, uuid
+
+import asyncio
+import hashlib
+import json
+import logging
+import time
+import uuid
 from pathlib import Path
-from uuid import UUID
 from typing import Any
-from fastapi import FastAPI, Depends, Header, HTTPException, UploadFile, File, Form, Request, Response
+from uuid import UUID
+
+from fastapi import (
+    Depends,
+    FastAPI,
+    File,
+    Form,
+    Header,
+    HTTPException,
+    Request,
+    Response,
+    UploadFile,
+)
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import StreamingResponse
-from app.config import settings
-from app.db.postgres import connect, close, db, cache
-from app.schemas.contracts import ChatRequest, ResumeRequest, CorpusCreate, VerificationReport, ClaimVerdict
-from app.rag.parser import parse_document
-from app.rag.chunker import chunk_pages
-from app.rag.embeddings import embed
-from app.graph.llm_router import ProviderError
-from app.mcp.client import configured_servers
-from app.api.limits import enforce_rate_limit
 from langgraph.checkpoint.postgres.aio import AsyncPostgresSaver
 from langgraph.types import Command
+
+from app.api.limits import enforce_rate_limit
+from app.config import settings
+from app.db.postgres import cache, close, connect, db
+from app.graph.llm_router import ProviderError
 from app.graph.workflow import build_graph
+from app.mcp.client import configured_servers
+from app.rag.chunker import chunk_pages
+from app.rag.embeddings import embed
+from app.rag.parser import parse_document
+from app.schemas.contracts import (
+    ChatRequest,
+    ClaimVerdict,
+    CorpusCreate,
+    ResumeRequest,
+    VerificationReport,
+)
 
 logging.basicConfig(level=settings.log_level)
 log = logging.getLogger("verifylens")
@@ -106,7 +130,7 @@ async def list_corpora(tenant: str = Depends(tenant_id)):
     return [dict(row) for row in rows]
 
 @app.post("/api/v1/docs", status_code=201)
-async def upload_doc(request: Request,file: UploadFile=File(...), corpus_id: UUID=Form(...), tenant: str=Depends(tenant_id)):
+async def upload_doc(request: Request,file: UploadFile=File(...), corpus_id: UUID=Form(...), tenant: str=Depends(tenant_id)):  # noqa: B008
     await enforce_rate_limit(request,tenant,"upload",settings.upload_rate_limit_per_minute)
     filename = Path(file.filename or "upload").name
     ext = Path(filename).suffix.lower()
@@ -128,12 +152,11 @@ async def upload_doc(request: Request,file: UploadFile=File(...), corpus_id: UUI
         pages=parse_document(filename,content); chunks=chunk_pages(pages)
         if len(chunks)>settings.max_document_chunks: raise HTTPException(413,"Document creates too many chunks for one upload")
         vectors=await embed([part[2] for part in chunks],task_type="RETRIEVAL_DOCUMENT")
-        async with db().acquire() as conn:
-            async with conn.transaction():
-                for (page,index,text),vector in zip(chunks,vectors):
-                    encoded="["+",".join(str(float(x)) for x in vector)+"]"
-                    await conn.execute("INSERT INTO document_chunks(document_id,corpus_id,page_num,chunk_index,content,embedding) VALUES($1::uuid,$2::uuid,$3,$4,$5,$6::vector)",doc_id,corpus_id,page,index,text,encoded)
-                await conn.execute("UPDATE documents SET status='indexed',page_count=$2 WHERE id=$1::uuid",doc_id,len(pages))
+        async with db().acquire() as conn, conn.transaction():
+            for (page,index,text),vector in zip(chunks,vectors):
+                encoded="["+",".join(str(float(x)) for x in vector)+"]"
+                await conn.execute("INSERT INTO document_chunks(document_id,corpus_id,page_num,chunk_index,content,embedding) VALUES($1::uuid,$2::uuid,$3,$4,$5,$6::vector)",doc_id,corpus_id,page,index,text,encoded)
+            await conn.execute("UPDATE documents SET status='indexed',page_count=$2 WHERE id=$1::uuid",doc_id,len(pages))
     except HTTPException:
         async with db().acquire() as conn: await conn.execute("UPDATE documents SET status='failed' WHERE id=$1::uuid",doc_id)
         raise

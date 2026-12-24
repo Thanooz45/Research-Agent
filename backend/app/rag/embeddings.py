@@ -1,13 +1,16 @@
-import httpx
 import asyncio
 import math
+
+import httpx
+
 from app.config import settings
 from app.graph.llm_router import ProviderError
+
 
 async def embed(texts: list[str],task_type:str="RETRIEVAL_QUERY") -> list[list[float]]:
     if not settings.gemini_api_key:
         raise ProviderError("EMBEDDING_UNAVAILABLE","GEMINI_API_KEY is required for vector embeddings")
-    vectors=[]
+    vectors: list[list[float]] = []
     async with httpx.AsyncClient(timeout=settings.request_timeout_seconds) as client:
         for start in range(0,len(texts),100):
             batch=texts[start:start+100]
