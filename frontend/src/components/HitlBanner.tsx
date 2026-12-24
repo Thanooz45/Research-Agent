@@ -1,0 +1,3 @@
+"use client";
+import {useState} from "react";
+export function HitlBanner({reason,onDecision}:{reason:string;onDecision:(decision:string,feedback:string)=>void}){const [feedback,setFeedback]=useState("");return <div className="hitl"><b>Review required</b><p>{reason}</p><textarea value={feedback} onChange={e=>setFeedback(e.target.value)} placeholder="Optional guidance for a retry"/><div><button onClick={()=>onDecision("approve",feedback)}>Approve</button><button onClick={()=>onDecision("retry",feedback)}>Retry</button><button onClick={()=>onDecision("reject",feedback)}>Reject</button></div></div>}

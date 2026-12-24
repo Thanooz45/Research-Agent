@@ -1,0 +1,107 @@
+VerifyLens macOS startup
+=======================
+
+Run each code block as a separate command. Do not add a backslash at the end.
+
+1. Install Homebrew
+-------------------
+Paste this one command into Terminal and wait for it to finish:
+
+    /bin/bash -c "$(curl -fsSL https://raw.githubusercontent.com/Homebrew/install/HEAD/install.sh)"
+
+The installer prints a PATH setup command at the end. Run that command exactly,
+then open a new Terminal window and check:
+
+    brew --version
+
+2. Go to the project folder
+---------------------------
+Run this as one command (the quotes preserve the space in the folder name):
+
+    cd "/Users/chintalapudithanooz/Documents/Projects/Research Agent"
+
+3. Install local services and runtimes
+--------------------------------------
+Run this one command and wait for it to finish:
+
+    brew install postgresql@18 pgvector redis node
+
+Python 3.13.16 is already installed on this Mac, so this command does not
+install another Python version. Confirm Terminal can find it:
+
+    python3.13 --version
+
+Start PostgreSQL:
+
+    brew services start postgresql@18
+
+Start Redis:
+
+    brew services start redis
+
+4. Create the local database (first setup only)
+-----------------------------------------------
+Run each command separately. If a role or database already exists, skip that
+CREATE command.
+
+    "$(brew --prefix postgresql@18)/bin/psql" postgres -c "CREATE ROLE verifylens LOGIN PASSWORD 'change_me';"
+
+    "$(brew --prefix postgresql@18)/bin/psql" postgres -c "CREATE DATABASE verifylens OWNER verifylens;"
+
+    "$(brew --prefix postgresql@18)/bin/psql" verifylens -c "CREATE EXTENSION IF NOT EXISTS vector;"
+
+Check PostgreSQL:
+
+    pg_isready -h localhost -p 5432
+
+Check Redis (expected output: PONG):
+
+    redis-cli ping
+
+5. Configure .env
+-----------------
+Make sure `.env` contains these local values and your Gemini API key:
+
+    DATABASE_URL=postgresql://verifylens:change_me@localhost:5432/verifylens
+    REDIS_URL=redis://localhost:6379/0
+    GEMINI_API_KEY=your_gemini_api_key
+
+6. Start the backend
+--------------------
+Run these one at a time from the project root:
+
+    python3.13 -m venv .venv
+
+    source .venv/bin/activate
+
+    cd backend
+
+    python -m pip install -e ".[dev]"
+
+    python -m uvicorn app.main:app --reload --host 0.0.0.0 --port 8000
+
+Leave this terminal running. Check the API at http://localhost:8000/readyz.
+
+7. Start the frontend
+---------------------
+Open a second Terminal window. Run each command separately:
+
+    cd "/Users/chintalapudithanooz/Documents/Projects/Research Agent/frontend"
+
+    npm install
+
+    set -a
+
+    source ../.env
+
+    set +a
+
+    npm run dev
+
+Open http://localhost:3000.
+
+Stop PostgreSQL and Redis when finished:
+
+    brew services stop postgresql@18
+
+    brew services stop redis

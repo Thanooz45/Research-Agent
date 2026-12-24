@@ -1,0 +1,43 @@
+services:
+  postgres:
+    image: pgvector/pgvector:pg16
+    environment: {POSTGRES_USER: verifylens, POSTGRES_PASSWORD: change_me, POSTGRES_DB: verifylens}
+    ports: ["5432:5432"]
+    volumes: ["pgdata:/var/lib/postgresql/data"]
+    healthcheck: {test: ["CMD-SHELL", "pg_isready -U verifylens"], interval: 5s, timeout: 3s, retries: 20}
+  redis:
+    image: redis:7-alpine
+    ports: ["6379:6379"]
+    healthcheck: {test: ["CMD", "redis-cli", "ping"], interval: 5s, timeout: 3s, retries: 20}
+  api:
+    build: ./backend
+    environment:
+      APP_ENV: ${APP_ENV:-development}
+      LOG_LEVEL: ${LOG_LEVEL:-INFO}
+      DATABASE_URL: ${DATABASE_URL:-postgresql://verifylens:change_me@postgres:5432/verifylens}
+      REDIS_URL: ${REDIS_URL:-redis://redis:6379/0}
+      API_KEY_SECRET: ${API_KEY_SECRET:-local-dev-secret-change-me-32-chars}
+      API_KEYS_JSON: ${API_KEYS_JSON:-}
+      CORS_ORIGINS: ${CORS_ORIGINS:-http://localhost:3000}
+      GEMINI_API_KEY: ${GEMINI_API_KEY:-}
+      GROQ_API_KEY: ${GROQ_API_KEY:-}
+      GEMINI_MODEL: ${GEMINI_MODEL:-gemini-4-hydrogen}
+      GROQ_MODEL: ${GROQ_MODEL:-openai/gpt-oss-120b}
+      EMBEDDING_MODEL: ${EMBEDDING_MODEL:-gemini-embedding-001}
+      MCP_SERVERS_JSON: ${MCP_SERVERS_JSON:-[]}
+      MCP_CACHE_TTL_SECONDS: ${MCP_CACHE_TTL_SECONDS:-1800}
+      LANGGRAPH_STRICT_MSGPACK: ${LANGGRAPH_STRICT_MSGPACK:-true}
+      MAX_GRAPH_RETRIES: ${MAX_GRAPH_RETRIES:-1}
+      MAX_UPLOAD_MB: ${MAX_UPLOAD_MB:-25}
+      MAX_DOCUMENT_CHUNKS: ${MAX_DOCUMENT_CHUNKS:-5000}
+      REQUEST_TIMEOUT_SECONDS: ${REQUEST_TIMEOUT_SECONDS:-90}
+    ports: ["8000:8000"]
+    depends_on: {postgres: {condition: service_healthy}, redis: {condition: service_healthy}}
+  web:
+    build:
+      context: ./frontend
+      args:
+        NEXT_PUBLIC_API_BASE_URL: ${NEXT_PUBLIC_API_BASE_URL:-http://localhost:8000}
+    ports: ["3000:3000"]
+    depends_on: [api]
+volumes: {pgdata: {}}
