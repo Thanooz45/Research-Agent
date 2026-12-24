@@ -61,3 +61,7 @@ class ResumeRequest(BaseModel):
 class CorpusCreate(BaseModel):
     name: str = Field(min_length=1, max_length=200)
     description: str | None = Field(default=None,max_length=2000)
+
+
+class ThreadUpdate(BaseModel):
+    corpus_id: UUID | None

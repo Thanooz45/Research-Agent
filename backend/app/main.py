@@ -8,6 +8,7 @@ import time
 import uuid
 from pathlib import Path
 from typing import Any
+from urllib.parse import quote
 from uuid import UUID
 
 from fastapi import (
@@ -40,6 +41,7 @@ from app.schemas.contracts import (
     ClaimVerdict,
     CorpusCreate,
     ResumeRequest,
+    ThreadUpdate,
     VerificationReport,
 )
 
@@ -129,6 +131,31 @@ async def list_corpora(tenant: str = Depends(tenant_id)):
         rows = await conn.fetch("SELECT c.id::text id,c.name,c.description,c.created_at,count(d.id)::int document_count FROM corpora c LEFT JOIN documents d ON d.corpus_id=c.id WHERE c.tenant_id=$1 GROUP BY c.id ORDER BY c.created_at DESC",tenant)
     return [dict(row) for row in rows]
 
+async def index_document(doc_id: str, corpus_id: str, filename: str, content: bytes) -> tuple[int, int]:
+    pages = parse_document(filename, content)
+    chunks = chunk_pages(pages)
+    if len(chunks) > settings.max_document_chunks:
+        raise HTTPException(413, "This file creates too many text chunks. Split it into smaller files.")
+    vectors = await embed([part[2] for part in chunks], task_type="RETRIEVAL_DOCUMENT")
+    async with db().acquire() as conn, conn.transaction():
+        await conn.execute("DELETE FROM document_chunks WHERE document_id=$1::uuid", doc_id)
+        for (page, index, text), vector in zip(chunks, vectors):
+            encoded = "[" + ",".join(str(float(value)) for value in vector) + "]"
+            await conn.execute(
+                "INSERT INTO document_chunks(document_id,corpus_id,page_num,chunk_index,content,embedding) VALUES($1::uuid,$2::uuid,$3,$4,$5,$6::vector)",
+                doc_id, corpus_id, page, index, text, encoded,
+            )
+        await conn.execute(
+            "UPDATE documents SET status='indexed',page_count=$2 WHERE id=$1::uuid", doc_id, len(pages)
+        )
+    return len(pages), len(chunks)
+
+
+async def mark_document_failed(doc_id: str) -> None:
+    async with db().acquire() as conn:
+        await conn.execute("UPDATE documents SET status='failed' WHERE id=$1::uuid", doc_id)
+
+
 @app.post("/api/v1/docs", status_code=201)
 async def upload_doc(request: Request,file: UploadFile=File(...), corpus_id: UUID=Form(...), tenant: str=Depends(tenant_id)):  # noqa: B008
     await enforce_rate_limit(request,tenant,"upload",settings.upload_rate_limit_per_minute)
@@ -136,37 +163,68 @@ async def upload_doc(request: Request,file: UploadFile=File(...), corpus_id: UUI
     ext = Path(filename).suffix.lower()
     expected = {".pdf":"application/pdf", ".txt":"text/plain", ".md":"text/markdown"}
     if ext not in expected or (file.content_type not in (expected[ext], "application/octet-stream", "text/plain" if ext==".md" else expected[ext])):
-        raise HTTPException(400,"Only matching PDF, TXT, and Markdown files are accepted")
+        raise HTTPException(400,"Unsupported file. Upload a PDF, TXT, or Markdown file with a matching file type.")
     content = await file.read(settings.max_upload_mb*1024*1024+1)
-    if len(content)>settings.max_upload_mb*1024*1024: raise HTTPException(413,"Upload exceeds configured limit")
-    if ext==".pdf" and not content.startswith(b"%PDF-"): raise HTTPException(400,"The uploaded file is not a valid PDF")
+    if len(content)>settings.max_upload_mb*1024*1024: raise HTTPException(413,f"File is larger than the {settings.max_upload_mb} MB upload limit.")
+    if ext==".pdf" and not content.startswith(b"%PDF-"): raise HTTPException(400,"This file does not contain a valid PDF document.")
     async with db().acquire() as conn:
         owner=await conn.fetchval("SELECT 1 FROM corpora WHERE id=$1::uuid AND tenant_id=$2",corpus_id,tenant)
-        if not owner: raise HTTPException(404,"Corpus not found")
+        if not owner: raise HTTPException(404,"Collection not found. Select a collection you own and try again.")
         digest=hashlib.sha256(content).hexdigest()
         old=await conn.fetchrow("SELECT id::text id,status FROM documents WHERE corpus_id=$1::uuid AND sha256=$2",corpus_id,digest)
         if old: return {"document_id":old["id"],"status":old["status"],"deduplicated":True}
-        row=await conn.fetchrow("INSERT INTO documents(tenant_id,corpus_id,filename,sha256,mime_type,status) VALUES($1,$2::uuid,$3,$4,$5,'processing') RETURNING id::text id",tenant,corpus_id,filename,digest,expected[ext])
+        row=await conn.fetchrow("INSERT INTO documents(tenant_id,corpus_id,filename,sha256,mime_type,source_data,status) VALUES($1,$2::uuid,$3,$4,$5,$6,'processing') RETURNING id::text id",tenant,corpus_id,filename,digest,expected[ext],content)
         doc_id=row["id"]
     try:
-        pages=parse_document(filename,content); chunks=chunk_pages(pages)
-        if len(chunks)>settings.max_document_chunks: raise HTTPException(413,"Document creates too many chunks for one upload")
-        vectors=await embed([part[2] for part in chunks],task_type="RETRIEVAL_DOCUMENT")
-        async with db().acquire() as conn, conn.transaction():
-            for (page,index,text),vector in zip(chunks,vectors):
-                encoded="["+",".join(str(float(x)) for x in vector)+"]"
-                await conn.execute("INSERT INTO document_chunks(document_id,corpus_id,page_num,chunk_index,content,embedding) VALUES($1::uuid,$2::uuid,$3,$4,$5,$6::vector)",doc_id,corpus_id,page,index,text,encoded)
-            await conn.execute("UPDATE documents SET status='indexed',page_count=$2 WHERE id=$1::uuid",doc_id,len(pages))
+        page_count, chunk_count = await index_document(doc_id, str(corpus_id), filename, content)
     except HTTPException:
-        async with db().acquire() as conn: await conn.execute("UPDATE documents SET status='failed' WHERE id=$1::uuid",doc_id)
+        await mark_document_failed(doc_id)
         raise
     except ProviderError as exc:
-        async with db().acquire() as conn: await conn.execute("UPDATE documents SET status='failed' WHERE id=$1::uuid",doc_id)
-        raise HTTPException(503,str(exc)) from exc
+        await mark_document_failed(doc_id)
+        raise HTTPException(503,"Document was uploaded, but embedding/indexing failed. Check the Gemini key and retry indexing.") from exc
+    except ValueError as exc:
+        await mark_document_failed(doc_id)
+        raise HTTPException(400,str(exc)) from exc
     except Exception as exc:
-        async with db().acquire() as conn: await conn.execute("UPDATE documents SET status='failed' WHERE id=$1::uuid",doc_id)
-        raise HTTPException(400,"Document parsing or indexing failed") from exc
-    return {"document_id":doc_id,"status":"indexed","chunks":len(chunks),"deduplicated":False}
+        await mark_document_failed(doc_id)
+        raise HTTPException(400,"Document indexing failed. Check the backend log and retry indexing.") from exc
+    return {"document_id":doc_id,"status":"indexed","pages":page_count,"chunks":chunk_count,"deduplicated":False}
+
+
+@app.post("/api/v1/docs/{doc_id}/reindex")
+async def reindex_doc(doc_id: UUID, request: Request, tenant: str=Depends(tenant_id)):
+    await enforce_rate_limit(request,tenant,"upload",settings.upload_rate_limit_per_minute)
+    async with db().acquire() as conn:
+        row=await conn.fetchrow("SELECT d.id::text id,d.corpus_id::text corpus_id,d.filename,d.source_data FROM documents d JOIN corpora c ON c.id=d.corpus_id WHERE d.id=$1::uuid AND c.tenant_id=$2",doc_id,tenant)
+        if not row: raise HTTPException(404,"Document not found in your collections.")
+        if row["source_data"] is None: raise HTTPException(409,"This document was uploaded before source files were retained. Remove it and upload the original again to enable re-indexing and previews.")
+        await conn.execute("UPDATE documents SET status='processing' WHERE id=$1::uuid",doc_id)
+    try:
+        pages, chunks = await index_document(row["id"],row["corpus_id"],row["filename"],bytes(row["source_data"]))
+    except HTTPException:
+        await mark_document_failed(row["id"])
+        raise
+    except ProviderError as exc:
+        await mark_document_failed(row["id"])
+        raise HTTPException(503,"Re-indexing failed because the embedding provider is unavailable.") from exc
+    except ValueError as exc:
+        await mark_document_failed(row["id"])
+        raise HTTPException(400,str(exc)) from exc
+    except Exception as exc:
+        await mark_document_failed(row["id"])
+        raise HTTPException(400,"Re-indexing failed. Check the backend log and retry.") from exc
+    return {"document_id":row["id"],"status":"indexed","pages":pages,"chunks":chunks}
+
+
+@app.get("/api/v1/docs/{doc_id}/source")
+async def document_source(doc_id: UUID, tenant: str=Depends(tenant_id)):
+    async with db().acquire() as conn:
+        row=await conn.fetchrow("SELECT d.filename,d.mime_type,d.source_data FROM documents d JOIN corpora c ON c.id=d.corpus_id WHERE d.id=$1::uuid AND c.tenant_id=$2",doc_id,tenant)
+    if not row: raise HTTPException(404,"Document not found in your collections.")
+    if row["source_data"] is None: raise HTTPException(410,"Original file is unavailable. Remove this older document and upload it again for source previews.")
+    filename=Path(row["filename"]).name
+    return Response(content=bytes(row["source_data"]),media_type=row["mime_type"],headers={"Content-Disposition":f"inline; filename*=UTF-8''{quote(filename)}","Cache-Control":"private, no-store","X-Content-Type-Options":"nosniff"})
 
 @app.delete("/api/v1/docs/{doc_id}",status_code=204)
 async def delete_doc(doc_id: UUID, tenant: str=Depends(tenant_id)):
@@ -179,10 +237,20 @@ async def threads(tenant: str=Depends(tenant_id)):
     async with db().acquire() as conn: rows=await conn.fetch("SELECT thread_id,title,corpus_id::text corpus_id,updated_at FROM threads WHERE tenant_id=$1 ORDER BY updated_at DESC LIMIT 100",tenant)
     return [dict(r) for r in rows]
 
+
+@app.patch("/api/v1/threads/{thread_id}")
+async def update_thread(thread_id: str, data: ThreadUpdate, tenant: str=Depends(tenant_id)):
+    async with db().acquire() as conn:
+        if data.corpus_id and not await conn.fetchval("SELECT 1 FROM corpora WHERE id=$1::uuid AND tenant_id=$2",data.corpus_id,tenant):
+            raise HTTPException(404,"Collection not found in your workspace.")
+        row=await conn.fetchrow("UPDATE threads SET corpus_id=$3::uuid,updated_at=now() WHERE thread_id=$1 AND tenant_id=$2 RETURNING thread_id,title,corpus_id::text corpus_id,updated_at",thread_id,tenant,data.corpus_id)
+    if not row: raise HTTPException(404,"Thread not found. Its collection will be saved with your next message.")
+    return dict(row)
+
 @app.get("/api/v1/docs")
 async def list_docs(corpus_id: UUID,tenant: str=Depends(tenant_id)):
     async with db().acquire() as conn:
-        rows=await conn.fetch("SELECT d.id::text id,d.filename,d.status,d.page_count,d.created_at FROM documents d JOIN corpora c ON c.id=d.corpus_id WHERE d.corpus_id=$1::uuid AND c.tenant_id=$2 ORDER BY d.created_at DESC",corpus_id,tenant)
+        rows=await conn.fetch("SELECT d.id::text id,d.filename,d.status,d.page_count,d.source_data IS NOT NULL AS source_available,d.created_at FROM documents d JOIN corpora c ON c.id=d.corpus_id WHERE d.corpus_id=$1::uuid AND c.tenant_id=$2 ORDER BY d.created_at DESC",corpus_id,tenant)
     return [dict(r) for r in rows]
 
 @app.get("/api/v1/threads/{thread_id}")
@@ -209,15 +277,20 @@ async def chat(req: ChatRequest,request: Request,tenant: str=Depends(tenant_id))
     if req.max_retries>settings.max_graph_retries: raise HTTPException(422,"max_retries exceeds server cap")
     async with db().acquire() as conn:
         if req.corpus_id and not await conn.fetchval("SELECT 1 FROM corpora WHERE id=$1::uuid AND tenant_id=$2",req.corpus_id,tenant): raise HTTPException(404,"Corpus not found")
-        await conn.execute("INSERT INTO threads(thread_id,tenant_id,corpus_id,title) VALUES($1,$2,$3::uuid,$4) ON CONFLICT(thread_id) DO UPDATE SET updated_at=now(),corpus_id=COALESCE(EXCLUDED.corpus_id,threads.corpus_id) WHERE threads.tenant_id=$2",req.thread_id,tenant,req.corpus_id,req.message[:80])
+        await conn.execute("INSERT INTO threads(thread_id,tenant_id,corpus_id,title) VALUES($1,$2,$3::uuid,$4) ON CONFLICT(thread_id) DO UPDATE SET updated_at=now(),corpus_id=EXCLUDED.corpus_id WHERE threads.tenant_id=$2",req.thread_id,tenant,req.corpus_id,req.message[:80])
         if not await conn.fetchval("SELECT 1 FROM threads WHERE thread_id=$1 AND tenant_id=$2",req.thread_id,tenant): raise HTTPException(404,"Thread not found")
+        prior=await conn.fetchval("SELECT messages FROM threads WHERE thread_id=$1 AND tenant_id=$2",req.thread_id,tenant)
+        if isinstance(prior,str): prior=json.loads(prior)
+        history=prior if isinstance(prior,list) else []
+        conversation_context="\n".join(f"{item.get('role','user')}: {str(item.get('content',''))[:3000]}" for item in history[-8:] if isinstance(item,dict))
+        conversation_context+=f"\nuser (latest turn): {req.message}"
         await conn.execute("UPDATE threads SET messages=messages || $3::jsonb,updated_at=now() WHERE thread_id=$1 AND tenant_id=$2",req.thread_id,tenant,json.dumps([{"role":"user","content":req.message}]))
     async def stream():
         started=time.monotonic()
         if research_graph is None:
             yield frame("error",{"code":"GRAPH_UNAVAILABLE","message":"Research workflow is not initialized."}); return
         config={"configurable":{"thread_id":req.thread_id}}
-        initial={"messages":[{"role":"user","content":req.message}],"thread_id":req.thread_id,"corpus_id":req.corpus_id,"enable_mcp":req.enable_mcp,"retry_count":0,"max_retries":req.max_retries,"total_tokens":0}
+        initial={"messages":[{"role":"user","content":req.message}],"conversation_context":conversation_context,"thread_id":req.thread_id,"corpus_id":req.corpus_id,"enable_mcp":req.enable_mcp,"retry_count":0,"max_retries":req.max_retries,"total_tokens":0}
         try:
             async with asyncio.timeout(settings.request_timeout_seconds):
                 async for mode,payload in research_graph.astream(initial,config,stream_mode=["updates","custom"]):

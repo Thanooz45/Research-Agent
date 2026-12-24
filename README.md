@@ -10,6 +10,10 @@ The app includes a Next.js web client, a FastAPI API, a PostgreSQL database with
 - Deduplicate identical uploads within a collection using a SHA-256 digest.
 - Parse documents, split text into page-aware overlapping chunks, and index 768-dimensional Gemini embeddings.
 - Ask questions against a selected collection using hybrid retrieval: PostgreSQL full-text search plus pgvector cosine similarity, combined with reciprocal rank fusion.
+- Continue a conversation with follow-up questions; the backend includes earlier user and assistant turns as context for follow-ups.
+- Switch the active collection from the sidebar or chat header without clearing the conversation. Each new message searches the collection currently selected.
+- Ask a pre-configured follow-up to explain evidence, find more evidence, or compare sources.
+- Receive a short clarification question when the model cannot resolve a follow-up reference from conversation context.
 - Optionally retrieve evidence through explicitly configured MCP tools.
 - Stream workflow stages, answer tokens, and claim verdicts to the browser using server-sent events (SSE).
 - See claims marked `supported`, `contradicted`, or `unverified`, including confidence, rationale, source title, page, quote, and citation details.
@@ -18,6 +22,9 @@ The app includes a Next.js web client, a FastAPI API, a PostgreSQL database with
 - Save thread messages, latest reports, audit runs, and LangGraph checkpoints in PostgreSQL so interrupted review can resume.
 - Browse recent threads and return to saved conversations.
 - Filter the claim ledger by verdict and expand citation details.
+- Click a document citation to open the original source at its cited PDF page, with the exact quote highlighted beside the viewer.
+- See upload transfer progress and the indexing stage, then re-index or remove documents from a collection.
+- Use subtle chat, source-preview, and workflow animations; the UI respects the operating system's reduced-motion preference.
 - Cache MCP results in Redis and apply per-tenant, per-route, per-client-IP sliding-window limits.
 
 If no collection or MCP source is available, the web client explains that a source must be added before VerifyLens can verify a question. It does not invent a source-grounded answer without evidence.
@@ -29,7 +36,7 @@ If no collection or MCP source is available, the web client explains that a sour
 3. Wait until the document status is `indexed`.
 4. Ask a specific question about the document.
 5. Follow the workflow chips as the app rewrites the question, retrieves evidence, adjudicates claims, optionally retries or pauses for review, then synthesizes the answer.
-6. Inspect the claim ledger and expand citations to read source quotes. RAG citations include document and page metadata; MCP citations include a source URL.
+6. Inspect the claim ledger. Click a RAG citation to open the original file at the cited page and see its highlighted quote. MCP citations open the source website.
 
 Example question:
 
@@ -58,7 +65,8 @@ FastAPI (backend/app/main.py)
           ▼                         ▼
 PostgreSQL + pgvector          Redis
   ├── corpora/documents           ├── rate-limit counters
-  ├── chunks and embeddings       └── MCP result cache
+  ├── original upload bytes       └── MCP result cache
+  ├── chunks and embeddings
   ├── threads and audit reports
   └── LangGraph checkpoints
           │
@@ -68,12 +76,12 @@ Gemini API (embeddings and generation); Groq generation fallback
 
 ### Research workflow
 
-1. **Rewrite query** uses the latest conversation turns to form a standalone question and extract up to six claims.
+1. **Rewrite query** uses the saved conversation turns to form a standalone question and extract up to six claims. If a follow-up reference is unresolved, it asks one brief clarifying question before retrieval.
 2. **Retrieve** embeds the question and searches the selected corpus. If enabled and configured, MCP tools run alongside RAG retrieval.
 3. **Adjudicate** evaluates each claim only against retrieved evidence and builds source citations. The citation gate removes unsupported citation references and prevents a RAG citation without document, page, and chunk metadata.
 4. **Retry routing** can refine the query and retrieve again when claims remain unverified, up to the configured retry cap.
 5. **Human review** pauses on contradicted claims. The user can approve, retry with feedback, or reject the run.
-6. **Synthesize** produces a streamed answer from the report and keeps only citation IDs present in the verdict ledger.
+6. **Synthesize** produces a streamed answer from the report and keeps only citation IDs present in the verdict ledger. Follow-up actions are placed below the answer.
 
 ## Repository layout
 
@@ -118,7 +126,7 @@ GROQ_API_KEY=replace_with_your_groq_api_key
 NEXT_PUBLIC_API_BASE_URL=http://localhost:8000
 ```
 
-For hosted services, replace `DATABASE_URL` with the PostgreSQL connection string copied from your Neon project's **Connect** dialog. Use the Redis **TCP** connection string from Upstash in `REDIS_URL`; this app uses a Redis TCP client, not Upstash's REST URL/token pair. On startup, the API applies the schema and creates the `vector` extension, so the PostgreSQL role must have permission to do so.
+For hosted services, replace `DATABASE_URL` with the PostgreSQL connection string copied from your Neon project's **Connect** dialog. Use the Redis **TCP** connection string from Upstash in `REDIS_URL`; this app uses a Redis TCP client, not Upstash's REST URL/token pair. On startup, the API applies the schema and creates the `vector` extension, so the PostgreSQL role must have permission to do so. The API stores uploaded file bytes in PostgreSQL to support source previews and re-indexing. Existing documents uploaded before that column was added need to be uploaded again to enable those actions.
 
 ### 2. Start the backend
 
@@ -217,8 +225,11 @@ API routes under `/api/v1` require `Authorization: Bearer <API_KEY_SECRET>` or a
 | `POST` | `/api/v1/docs` | Multipart document upload (`file`, `corpus_id`). |
 | `GET` | `/api/v1/docs?corpus_id=<uuid>` | List documents in a collection. |
 | `DELETE` | `/api/v1/docs/{doc_id}` | Delete a document and its chunks. |
+| `POST` | `/api/v1/docs/{doc_id}/reindex` | Re-parse and re-embed the retained original file. |
+| `GET` | `/api/v1/docs/{doc_id}/source` | Return the retained original file for an authenticated source preview. |
 | `GET` | `/api/v1/threads` | List recent tenant threads. |
 | `GET` | `/api/v1/threads/{thread_id}` | Load thread, report, and pending review state. |
+| `PATCH` | `/api/v1/threads/{thread_id}` | Change the collection associated with a saved thread. |
 | `POST` | `/api/v1/chat/stream` | Start a research run; returns SSE events. |
 | `POST` | `/api/v1/chat/resume` | Resume a checkpoint after a human review decision; returns SSE. |
 
@@ -265,7 +276,8 @@ The frontend CI checks are ESLint, TypeScript, and a Next.js production build. `
 - **Embedding/indexing error:** Gemini credentials are required for embeddings. Confirm the Gemini key and `EMBEDDING_MODEL` are valid and that outbound HTTPS is available.
 - **PostgreSQL/Redis readiness failure:** verify both connection URLs and credentials. For Upstash, use the TCP URL (usually `rediss://`), not the REST URL/token pair.
 - **`Corpus not found`:** select an existing collection owned by the current API tenant.
-- **Upload rejected:** accepted file extensions are `.pdf`, `.txt`, and `.md`; the MIME type must match and the file must be within `MAX_UPLOAD_MB`.
+- **Upload rejected:** accepted file extensions are `.pdf`, `.txt`, and `.md`; the MIME type must match and the file must be within `MAX_UPLOAD_MB`. The UI displays the server's reason beside the collection.
+- **Source preview or re-index says original file is unavailable:** this can happen for documents uploaded before original file retention was added. Remove the old entry and upload its original file again.
 - **Research timeout/provider failure:** check provider credentials and limits, reduce the question scope, and inspect backend logs using the request ID returned in the response headers.
 
 ## Deployment and boundaries
@@ -274,4 +286,4 @@ The tagged deployment workflow builds and pushes immutable GHCR images. Environm
 
 The API currently uses a static application credential plus optional key-to-tenant mappings. Production deployments should put credential issuance and rotation behind an identity system, inject secrets through the hosting platform, use explicit CORS origins, enable TLS, and restrict MCP tools to trusted read-only endpoints.
 
-Source text is sent to Gemini for embeddings. The question, claims, and retrieved evidence are sent to the configured generation provider (Gemini first when configured, with Groq available as fallback under the router's failure rules). MCP queries are sent to configured MCP endpoints. Do not upload material you are not authorized to process with these external providers.
+Original document bytes, page-aware text chunks, and embeddings are stored in PostgreSQL. Source text is also sent to Gemini for embeddings. The question, conversation context, claims, and retrieved evidence are sent to the configured generation provider (Gemini first when configured, with Groq available as fallback under the router's failure rules). MCP queries are sent to configured MCP endpoints. Do not upload material you are not authorized to store or process with these external providers.

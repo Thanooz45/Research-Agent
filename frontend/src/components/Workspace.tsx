@@ -1,15 +1,16 @@
 "use client";
 
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { useRouter } from "next/navigation";
-import { api, ApiError, base, authHeaders } from "../lib/api";
+import { api, ApiError, base, authHeaders, uploadDocument } from "../lib/api";
 import { readSSE } from "../lib/sse";
 import { Sidebar } from "./Sidebar";
 import { NodeStatusBar } from "./NodeStatusBar";
 import { VerdictLedger } from "./VerdictLedger";
 import { ChatStream } from "./ChatStream";
 import { HitlBanner } from "./HitlBanner";
-import type { ClaimVerdict, Corpus, Document, Message, Thread, ThreadDetail } from "../types/contracts";
+import { SourcePreview } from "./SourcePreview";
+import type { Citation, ClaimVerdict, Corpus, Document, Message, Thread, ThreadDetail } from "../types/contracts";
 
 function errorMessage(error: unknown) {
   if (error instanceof TypeError) return `Cannot reach the API at ${base}. Start the backend and check NEXT_PUBLIC_API_BASE_URL.`;
@@ -18,6 +19,7 @@ function errorMessage(error: unknown) {
 
 export function Workspace({ initialThreadId = "" }: { initialThreadId?: string }) {
   const router = useRouter();
+  const questionInput = useRef<HTMLTextAreaElement>(null);
   const [thread, setThread] = useState(initialThreadId);
   const [threads, setThreads] = useState<Thread[]>([]);
   const [corpora, setCorpora] = useState<Corpus[]>([]);
@@ -31,6 +33,12 @@ export function Workspace({ initialThreadId = "" }: { initialThreadId?: string }
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const [uploading, setUploading] = useState(false);
+  const [uploadProgress, setUploadProgress] = useState(0);
+  const [uploadStage, setUploadStage] = useState("");
+  const [uploadNotice, setUploadNotice] = useState<{ kind: "success" | "error"; text: string } | null>(null);
+  const [processingDocumentId, setProcessingDocumentId] = useState("");
+  const [documentsVersion, setDocumentsVersion] = useState(0);
+  const [activeCitation, setActiveCitation] = useState<Citation | null>(null);
   const [interruptReason, setInterruptReason] = useState("");
   const [maxRetries, setMaxRetries] = useState(1);
   const [mcpConfigured, setMcpConfigured] = useState(false);
@@ -86,7 +94,7 @@ export function Workspace({ initialThreadId = "" }: { initialThreadId?: string }
     api<Document[]>(`/api/v1/docs?corpus_id=${encodeURIComponent(corpus)}`)
       .then(setDocuments)
       .catch((cause: unknown) => setError(errorMessage(cause)));
-  }, [corpus, uploading]);
+  }, [corpus, uploading, documentsVersion]);
 
   const applyThread = useCallback((detail: ThreadDetail) => {
     setCorpus(detail.corpus_id || "");
@@ -130,6 +138,22 @@ export function Workspace({ initialThreadId = "" }: { initialThreadId?: string }
     }
   }
 
+  async function selectCollection(id: string) {
+    setCorpus(id);
+    setError("");
+    if (!thread) return;
+    try {
+      await api(`/api/v1/threads/${thread}`, {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ corpus_id: id || null }),
+      });
+    } catch (cause) {
+      if (cause instanceof ApiError && cause.status === 404) return;
+      setError(errorMessage(cause));
+    }
+  }
+
   async function createCorpus() {
     const name = window.prompt("Name this source collection");
     if (!name?.trim()) return;
@@ -140,7 +164,7 @@ export function Workspace({ initialThreadId = "" }: { initialThreadId?: string }
         body: JSON.stringify({ name: name.trim() }),
       });
       await reload();
-      setCorpus(created.id);
+      await selectCollection(created.id);
     } catch (cause) {
       setError(errorMessage(cause));
     }
@@ -149,18 +173,66 @@ export function Workspace({ initialThreadId = "" }: { initialThreadId?: string }
   async function upload(file: File) {
     if (!corpus) return;
     setUploading(true);
+    setUploadProgress(0);
+    setUploadStage(`Uploading ${file.name}`);
+    setUploadNotice(null);
     setError("");
     try {
-      const form = new FormData();
-      form.append("file", file);
-      form.append("corpus_id", corpus);
-      await api("/api/v1/docs", { method: "POST", body: form });
+      const result = await uploadDocument(file, corpus, (percent, indexing) => {
+        setUploadProgress(percent);
+        if (indexing) setUploadStage("Indexing with Gemini…");
+        else setUploadStage(`Uploading ${file.name}`);
+      });
+      if (result.deduplicated && result.status !== "indexed") {
+        setUploadNotice({ kind: "error", text: "This file is already in the collection but did not finish indexing. Use Re-index to retry." });
+      } else {
+        setUploadNotice({ kind: "success", text: result.deduplicated ? "This exact file is already indexed." : `${file.name} indexed · ${result.pages} page${result.pages === 1 ? "" : "s"} · ${result.chunks} searchable passages.` });
+      }
+      setDocumentsVersion((version) => version + 1);
       await reload();
     } catch (cause) {
-      setError(errorMessage(cause));
+      const message = cause instanceof ApiError && cause.status === 503
+        ? "Indexing needs Gemini embeddings. Check GEMINI_API_KEY in the backend .env, then re-index this file."
+        : errorMessage(cause);
+      setUploadNotice({ kind: "error", text: message });
+      setError(message);
     } finally {
       setUploading(false);
+      setUploadStage("");
     }
+  }
+
+  async function reindexDocument(document: Document) {
+    setProcessingDocumentId(document.id);
+    setUploadNotice(null);
+    try {
+      const result = await api<{ pages: number; chunks: number }>(`/api/v1/docs/${document.id}/reindex`, { method: "POST" });
+      setUploadNotice({ kind: "success", text: `${document.filename} re-indexed · ${result.pages} pages · ${result.chunks} searchable passages.` });
+      setDocumentsVersion((version) => version + 1);
+    } catch (cause) {
+      setUploadNotice({ kind: "error", text: errorMessage(cause) });
+    } finally {
+      setProcessingDocumentId("");
+    }
+  }
+
+  async function removeDocument(document: Document) {
+    if (!window.confirm(`Remove ${document.filename} and its indexed passages from this collection?`)) return;
+    setProcessingDocumentId(document.id);
+    try {
+      await api(`/api/v1/docs/${document.id}`, { method: "DELETE" });
+      setUploadNotice({ kind: "success", text: `${document.filename} removed from this collection.` });
+      setDocumentsVersion((version) => version + 1);
+    } catch (cause) {
+      setUploadNotice({ kind: "error", text: errorMessage(cause) });
+    } finally {
+      setProcessingDocumentId("");
+    }
+  }
+
+  function setFollowUp(prompt: string) {
+    setQuestion(prompt);
+    questionInput.current?.focus();
   }
 
   function handleStreamEvent(event: { event: string; data: Record<string, unknown> }) {
@@ -248,16 +320,25 @@ export function Workspace({ initialThreadId = "" }: { initialThreadId?: string }
 
   const visibleAnswer = answer && !messages.some((message) => message.role === "assistant" && message.content === answer);
   const examples = ["Summarize the main findings", "What evidence supports this claim?", "Compare the sources"];
+  const collectionName = corpora.find((item) => item.id === corpus)?.name;
+  const researchStatus = busy
+    ? statuses.rag_retrieve === "running" ? `Searching ${collectionName ? `${collectionName} documents` : "connected sources"}…`
+      : statuses.adjudicate === "running" ? "Checking claims against the retrieved evidence…"
+        : statuses.synthesize === "running" ? "Writing an answer with citations…"
+          : "Understanding your question and conversation…"
+    : collectionName ? `Using ${collectionName} · follow-ups stay in this chat`
+      : "Select a collection to ground this chat in your documents";
 
   return (
     <main className="shell">
-      <Sidebar corpora={corpora} corpus={corpus} setCorpus={setCorpus} onUpload={upload} threads={threads} onNewThread={newThread} onSelectThread={selectThread} onCreateCorpus={createCorpus} activeThread={thread} documents={documents} uploading={uploading} />
+      <Sidebar corpora={corpora} corpus={corpus} setCorpus={selectCollection} onUpload={upload} uploadProgress={uploadProgress} uploadStage={uploadStage} uploadNotice={uploadNotice} threads={threads} onNewThread={newThread} onSelectThread={selectThread} onCreateCorpus={createCorpus} onReindexDocument={reindexDocument} onRemoveDocument={removeDocument} processingDocumentId={processingDocumentId} activeThread={thread} documents={documents} uploading={uploading} />
       <section className="chat">
         <header className="chat-header">
-          <div><small>VERIFYLENS · RESEARCH WORKSPACE</small><h2>Ask with evidence</h2></div>
+          <div className="chat-title-block"><small>VERIFYLENS · RESEARCH WORKSPACE</small><h2>Ask with evidence</h2><label className="header-collection"><span>Collection</span><select aria-label="Collection for this chat" value={corpus} onChange={(event) => void selectCollection(event.target.value)}><option value="">No collection</option>{corpora.map((item) => <option key={item.id} value={item.id}>{item.name}</option>)}</select></label></div>
           <div className="connection-status"><span className={`live ${apiReady === false ? "offline" : ""}`}><i />{uploading ? "Indexing source" : busy ? "Researching" : apiReady === false ? "Backend offline" : apiReady === null ? "Connecting" : "Backend online"}</span><span className={`provider-ready ${providerKeys?.length ? "configured" : ""}`}>{providerKeys === null ? "Provider config unchecked" : providerKeys.length ? `${providerKeys.join(" + ")} key loaded` : "No model provider key loaded"}</span></div>
         </header>
         <NodeStatusBar statuses={statuses} />
+        <div className={`research-context ${busy ? "active" : ""}`} aria-live="polite"><span className="context-pulse" />{researchStatus}</div>
         <div className="conversation">
           {!messages.length && !answer && !interruptReason && (
             <section className="welcome">
@@ -272,16 +353,18 @@ export function Workspace({ initialThreadId = "" }: { initialThreadId?: string }
           {messages.map((message, index) => <div className={`message ${message.role}`} key={`${thread}-${index}`}>{message.role === "assistant" ? <ChatStream answer={message.content} /> : message.content}</div>)}
           {visibleAnswer && <div className="message assistant"><ChatStream answer={answer} /></div>}
           {busy && !answer && <div className="thinking"><span /><span /><span /> Checking your question against the research workflow…</div>}
+          {!busy && !interruptReason && messages.at(-1)?.role === "assistant" && verdicts.length > 0 && <div className="follow-up-actions" aria-label="Suggested follow-up questions"><span>Continue exploring</span><button onClick={() => setFollowUp("Explain the evidence for each claim in your last answer, and show how each source quote supports or contradicts it.")}>Explain evidence</button><button onClick={() => setFollowUp("Find more evidence for the claims in your last answer and update their verdicts.")}>Find more evidence</button><button onClick={() => setFollowUp("Compare the sources in your last answer. Show where they agree or conflict.")}>Compare sources</button></div>}
           {interruptReason && <HitlBanner reason={interruptReason} onDecision={resume} />}
           {error && <div className="error" role="alert"><strong>Something needs attention</strong><span>{error}</span></div>}
         </div>
         <form className="composer" onSubmit={(event) => { event.preventDefault(); void send(); }}>
-          <textarea aria-label="Your research question" value={question} onChange={(event) => setQuestion(event.target.value)} disabled={Boolean(interruptReason)} onKeyDown={(event) => { if (event.key === "Enter" && !event.shiftKey) { event.preventDefault(); void send(); } }} placeholder={interruptReason ? "Resolve the review above to continue" : "Ask anything about your sources…"} />
+          <textarea ref={questionInput} aria-label="Your research question" value={question} onChange={(event) => setQuestion(event.target.value)} disabled={Boolean(interruptReason)} onKeyDown={(event) => { if (event.key === "Enter" && !event.shiftKey) { event.preventDefault(); void send(); } }} placeholder={interruptReason ? "Resolve the review above to continue" : "Ask anything about your sources…"} />
           <div className="composer-footer"><span>Enter to send · Shift + Enter for a new line</span><button disabled={busy || Boolean(interruptReason) || !question.trim()}>{busy ? "Researching…" : error ? "Retry ↗" : "Ask VerifyLens ↗"}</button></div>
         </form>
         <p className="privacy-note">Answers include a claim ledger so you can inspect the evidence behind them.</p>
       </section>
-      <aside className="inspector"><div className="inspector-head"><small>RESEARCH DETAILS</small><h2>Claim ledger</h2><p>Evidence and verification for this answer.</p></div><VerdictLedger verdicts={verdicts} /></aside>
+      <aside className="inspector"><div className="inspector-head"><small>RESEARCH DETAILS</small><h2>Claim ledger</h2><p>Evidence and verification for this answer.</p></div><VerdictLedger verdicts={verdicts} onOpenCitation={setActiveCitation} /></aside>
+      {activeCitation && <SourcePreview citation={activeCitation} onClose={() => setActiveCitation(null)} />}
     </main>
   );
 }

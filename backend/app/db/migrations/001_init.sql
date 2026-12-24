@@ -1,7 +1,8 @@
 CREATE EXTENSION IF NOT EXISTS vector;
 CREATE EXTENSION IF NOT EXISTS pgcrypto;
 CREATE TABLE IF NOT EXISTS corpora (id uuid PRIMARY KEY DEFAULT gen_random_uuid(), tenant_id text NOT NULL, name text NOT NULL, description text, created_at timestamptz NOT NULL DEFAULT now());
-CREATE TABLE IF NOT EXISTS documents (id uuid PRIMARY KEY DEFAULT gen_random_uuid(), tenant_id text NOT NULL, corpus_id uuid NOT NULL REFERENCES corpora(id) ON DELETE CASCADE, filename text NOT NULL, sha256 text NOT NULL, mime_type text NOT NULL, page_count integer NOT NULL DEFAULT 1, status text NOT NULL DEFAULT 'processing', created_at timestamptz NOT NULL DEFAULT now(), UNIQUE(corpus_id, sha256));
+CREATE TABLE IF NOT EXISTS documents (id uuid PRIMARY KEY DEFAULT gen_random_uuid(), tenant_id text NOT NULL, corpus_id uuid NOT NULL REFERENCES corpora(id) ON DELETE CASCADE, filename text NOT NULL, sha256 text NOT NULL, mime_type text NOT NULL, source_data bytea, page_count integer NOT NULL DEFAULT 1, status text NOT NULL DEFAULT 'processing', created_at timestamptz NOT NULL DEFAULT now(), UNIQUE(corpus_id, sha256));
+ALTER TABLE documents ADD COLUMN IF NOT EXISTS source_data bytea;
 CREATE TABLE IF NOT EXISTS document_chunks (id uuid PRIMARY KEY DEFAULT gen_random_uuid(), document_id uuid NOT NULL REFERENCES documents(id) ON DELETE CASCADE, corpus_id uuid NOT NULL REFERENCES corpora(id) ON DELETE CASCADE, page_num integer NOT NULL CHECK(page_num >= 1), chunk_index integer NOT NULL, content text NOT NULL, tsv tsvector GENERATED ALWAYS AS (to_tsvector('english', content)) STORED, embedding vector(768), created_at timestamptz NOT NULL DEFAULT now(), UNIQUE(document_id, chunk_index));
 CREATE INDEX IF NOT EXISTS chunks_corpus_idx ON document_chunks(corpus_id);
 CREATE INDEX IF NOT EXISTS chunks_tsv_idx ON document_chunks USING gin(tsv);
