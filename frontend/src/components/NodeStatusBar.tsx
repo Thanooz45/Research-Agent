@@ -1,2 +1,0 @@
-"use client";
-export function NodeStatusBar({statuses}:{statuses:Record<string,string>}){return <div className="statuses">{["rewrite_query","rag_retrieve","mcp_retrieve","adjudicate","retry_router","human_review","synthesize"].filter(n=>statuses[n]||!["mcp_retrieve","retry_router","human_review"].includes(n)).map(n=><span key={n} className={statuses[n]||""}>{n.replaceAll("_"," ")} {statuses[n]==="running"?"…":""}</span>)}</div>}

@@ -31,13 +31,14 @@ services:
       MAX_UPLOAD_MB: ${MAX_UPLOAD_MB:-25}
       MAX_DOCUMENT_CHUNKS: ${MAX_DOCUMENT_CHUNKS:-5000}
       REQUEST_TIMEOUT_SECONDS: ${REQUEST_TIMEOUT_SECONDS:-90}
+      PROVIDER_TIMEOUT_SECONDS: ${PROVIDER_TIMEOUT_SECONDS:-20}
     ports: ["8000:8000"]
     depends_on: {postgres: {condition: service_healthy}, redis: {condition: service_healthy}}
   web:
     build:
       context: ./frontend
       args:
-        NEXT_PUBLIC_API_BASE_URL: ${NEXT_PUBLIC_API_BASE_URL:-http://localhost:8000}
+        VITE_API_BASE_URL: ${VITE_API_BASE_URL:-http://localhost:8000}
     ports: ["3000:3000"]
     depends_on: [api]
 volumes: {pgdata: {}}

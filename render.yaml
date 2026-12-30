@@ -1,0 +1,42 @@
+services:
+  - type: web
+    name: verifylens-api
+    runtime: docker
+    plan: starter
+    rootDir: backend
+    dockerfilePath: ./Dockerfile
+    dockerContext: .
+    healthCheckPath: /readyz
+    envVars:
+      - key: APP_ENV
+        value: production
+      - key: LOG_LEVEL
+        value: INFO
+      - key: DATABASE_URL
+        sync: false
+      - key: REDIS_URL
+        sync: false
+      - key: API_KEY_SECRET
+        generateValue: true
+      - key: API_KEYS_JSON
+        value: "{}"
+      - key: CORS_ORIGINS
+        sync: false
+      - key: GEMINI_API_KEY
+        sync: false
+      - key: GEMINI_MODEL
+        value: gemini-4-hydrogen
+      - key: GROQ_API_KEY
+        sync: false
+      - key: GROQ_MODEL
+        value: openai/gpt-oss-120b
+      - key: EMBEDDING_MODEL
+        value: gemini-embedding-001
+      - key: MAX_GRAPH_RETRIES
+        value: "1"
+      - key: MAX_UPLOAD_MB
+        value: "25"
+      - key: REQUEST_TIMEOUT_SECONDS
+        value: "90"
+      - key: PROVIDER_TIMEOUT_SECONDS
+        value: "20"

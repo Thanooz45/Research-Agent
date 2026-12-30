@@ -8,6 +8,7 @@ from pydantic import AnyHttpUrl, TypeAdapter, ValidationError
 
 from app.config import settings
 from app.db.postgres import cache
+from app.security.ssrf import validate_public_url
 
 log=logging.getLogger("verifylens.mcp")
 _url_adapter=TypeAdapter(AnyHttpUrl)
@@ -84,6 +85,7 @@ async def retrieve(query:str)->tuple[list[dict],list[str]]:
                 url=item.get("url") or item.get("source_url"); text=item.get("text") or item.get("content") or item.get("snippet")
                 if not url or not text: continue
                 _url_adapter.validate_python(url)
+                validate_public_url(str(url))
                 evidence.append({"source_kind":"mcp","title":str(item.get("title") or url),"source_url":str(url),"content":str(text)[:10000],"retrieved_at":datetime.now(UTC).isoformat()})
             return evidence,[]
         except (TimeoutError, httpx.HTTPError, ValueError, ValidationError, KeyError) as exc:

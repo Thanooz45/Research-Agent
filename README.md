@@ -1,8 +1,8 @@
 # VerifyLens
 
-VerifyLens is an evidence-grounded research workspace. Ask questions about documents in a collection, receive a streamed Markdown answer, and inspect the verdict and citations for each extracted claim.
+VerifyLens is a conversational AI workspace with two modes: general chat for natural back-and-forth, and evidence-grounded research when you select a source collection. Research replies include a claim ledger with verdicts and citations.
 
-The app includes a Next.js web client, a FastAPI API, a PostgreSQL database with pgvector, Redis, Gemini embeddings, Gemini/Groq generation, and an optional read-only MCP search integration.
+The app includes a React + Vite web client, a FastAPI API, a PostgreSQL database with pgvector, Redis, Gemini embeddings, Gemini/Groq generation, and an optional read-only MCP search integration.
 
 ## What you can do
 
@@ -11,6 +11,7 @@ The app includes a Next.js web client, a FastAPI API, a PostgreSQL database with
 - Parse documents, split text into page-aware overlapping chunks, and index 768-dimensional Gemini embeddings.
 - Ask questions against a selected collection using hybrid retrieval: PostgreSQL full-text search plus pgvector cosine similarity, combined with reciprocal rank fusion.
 - Continue a conversation with follow-up questions; the backend includes earlier user and assistant turns as context for follow-ups.
+- Use VerifyLens as a general-purpose streaming chatbot without selecting a collection; each thread keeps its own conversational context and saved replies.
 - Switch the active collection from the sidebar or chat header without clearing the conversation. Each new message searches the collection currently selected.
 - Ask a pre-configured follow-up to explain evidence, find more evidence, or compare sources.
 - Receive a short clarification question when the model cannot resolve a follow-up reference from conversation context.
@@ -27,7 +28,7 @@ The app includes a Next.js web client, a FastAPI API, a PostgreSQL database with
 - Use subtle chat, source-preview, and workflow animations; the UI respects the operating system's reduced-motion preference.
 - Cache MCP results in Redis and apply per-tenant, per-route, per-client-IP sliding-window limits.
 
-If no collection or MCP source is available, the web client explains that a source must be added before VerifyLens can verify a question. It does not invent a source-grounded answer without evidence.
+With no collection selected, VerifyLens answers in general chat mode. Selecting a collection switches that conversation to evidence-grounded research and enables the claim ledger.
 
 ## User flow and output
 
@@ -47,7 +48,7 @@ The output contains a concise Markdown answer with citations such as `[C1]`, plu
 ## Architecture
 
 ```text
-Browser (Next.js)
+Browser (React + Vite)
   ├── collection, document, thread, and claim-ledger UI
   ├── Bearer-authenticated JSON requests
   └── SSE client for workflow updates and answer tokens
@@ -92,7 +93,8 @@ backend/
   tests/               Backend unit and contract tests
   pyproject.toml       Python dependencies and Ruff/pytest settings
 frontend/
-  src/app/             Next.js app routes and styles
+  src/main.tsx         React entry point and client-side thread routing
+  src/app/style.css    Workspace styles
   src/components/      Workspace, sidebar, streaming chat, and claim ledger
   src/lib/              API and SSE clients
 evals/                  Golden fixture validation
@@ -112,6 +114,8 @@ The native local workflow does not require Docker. For the full macOS walkthroug
 
 ## Quick start
 
+The browser opens on the public product landing page. Choose **Open workspace** to use the chat and document research tools. The workspace is also available at `/app`, and saved threads use `/threads/<thread-id>`.
+
 ### 1. Configure the root `.env`
 
 Copy `.env.example` to `.env`, then set provider keys and the database URLs. Never commit `.env`.
@@ -123,7 +127,7 @@ DATABASE_URL=postgresql://verifylens:change_me@localhost:5432/verifylens
 REDIS_URL=redis://localhost:6379/0
 GEMINI_API_KEY=replace_with_your_gemini_api_key
 GROQ_API_KEY=replace_with_your_groq_api_key
-NEXT_PUBLIC_API_BASE_URL=http://localhost:8000
+VITE_API_BASE_URL=http://localhost:8000
 ```
 
 For hosted services, replace `DATABASE_URL` with the PostgreSQL connection string copied from your Neon project's **Connect** dialog. Use the Redis **TCP** connection string from Upstash in `REDIS_URL`; this app uses a Redis TCP client, not Upstash's REST URL/token pair. On startup, the API applies the schema and creates the `vector` extension, so the PostgreSQL role must have permission to do so. The API stores uploaded file bytes in PostgreSQL to support source previews and re-indexing. Existing documents uploaded before that column was added need to be uploaded again to enable those actions.
@@ -137,7 +141,7 @@ python3.13 -m venv .venv
 source .venv/bin/activate
 cd backend
 python -m pip install -e ".[dev]"
-python -m uvicorn app.main:app --reload --host 0.0.0.0 --port 8000
+python -m uvicorn app.main:app --reload --reload-dir app --host 0.0.0.0 --port 8000
 ```
 
 If `.venv` already exists, skip the virtual-environment creation command. The API applies its database schema at startup. Check readiness at <http://localhost:8000/readyz>.
@@ -159,7 +163,7 @@ Open <http://localhost:3000>. The browser uses the local app token automatically
 
 ## Configuration reference
 
-All variables are read from the repository-root `.env` by the backend. `NEXT_PUBLIC_API_BASE_URL` is consumed by the frontend and is exposed to the browser by design. Other provider secrets stay in the backend environment.
+All variables are read from the repository-root `.env` by the backend. `VITE_API_BASE_URL` is consumed by the frontend and is exposed to the browser by design. Other provider secrets stay in the backend environment.
 
 | Variable | Purpose | Default/example |
 | --- | --- | --- |
@@ -183,10 +187,11 @@ All variables are read from the repository-root `.env` by the backend. `NEXT_PUB
 | `MAX_GRAPH_RETRIES` | Maximum research retries, bounded from 0 through 3. | `1` |
 | `MAX_UPLOAD_MB` | Upload size limit. | `25` |
 | `MAX_DOCUMENT_CHUNKS` | Maximum chunks from a single upload. | `5000` |
-| `REQUEST_TIMEOUT_SECONDS` | Upper bound for a streamed research run/provider requests. | `90` |
+| `REQUEST_TIMEOUT_SECONDS` | Overall upper bound for a streamed chat or research request. | `90` |
+| `PROVIDER_TIMEOUT_SECONDS` | Per-provider network timeout; a timeout advances to the next configured provider when fallback is available. | `20` |
 | `CHAT_RATE_LIMIT_PER_MINUTE` | Chat requests per tenant, route, and client IP. | `30` |
 | `UPLOAD_RATE_LIMIT_PER_MINUTE` | Upload requests per tenant, route, and client IP. | `10` |
-| `NEXT_PUBLIC_API_BASE_URL` | API URL used by the web client. | `http://localhost:8000` |
+| `VITE_API_BASE_URL` | API URL used by the web client. | `http://localhost:8000` |
 
 The local `API_KEY_SECRET` is only a development convenience. Use a strong unique value and managed secret injection for shared or production environments. If `API_KEYS_JSON` is used, each key maps to a tenant ID, for example `{"tenant-one-key":"tenant-one"}`.
 
@@ -239,13 +244,14 @@ Chat request example:
 {
   "thread_id": "thread-uuid-or-stable-id",
   "message": "Does the document say 42 participants completed the study?",
+  "mode": "research",
   "corpus_id": "collection-uuid",
   "enable_mcp": true,
   "max_retries": 1
 }
 ```
 
-The stream emits `node_status`, `token`, `verdict`, `interrupt`, `report`, `done`, and `error` events as the workflow progresses. Resume requests accept `decision` as `approve`, `retry`, or `reject`, plus optional `feedback`.
+Set `mode` to `chat` for general assistant replies or `research` for the evidence workflow (the default preserves compatibility with older clients). The stream emits `node_status`, `token`, `verdict`, `interrupt`, `report`, `done`, and `error` events as the workflow progresses. Resume requests accept `decision` as `approve`, `retry`, or `reject`, plus optional `feedback`.
 
 ## Checks and development
 
@@ -266,11 +272,11 @@ mypy app --ignore-missing-imports
 pytest tests
 ```
 
-The frontend CI checks are ESLint, TypeScript, and a Next.js production build. `evals/run_evals.py` currently validates the golden fixture shape; model-quality thresholds from the spec still need a credentialed evaluation implementation.
+The frontend CI checks are TypeScript and a Vite production build. `evals/run_evals.py` currently validates the golden fixture shape; model-quality thresholds from the spec still need a credentialed evaluation implementation.
 
 ## Troubleshooting
 
-- **Browser says Backend offline:** check <http://localhost:8000/readyz>, then confirm `NEXT_PUBLIC_API_BASE_URL` points to the backend and restart both dev servers after editing `.env`. Development CORS allows localhost and private local-network origins; production must list exact trusted origins.
+- **Browser says Backend offline:** check <http://localhost:8000/readyz>, then confirm `VITE_API_BASE_URL` points to the backend and restart both dev servers after editing `.env`. Development CORS allows localhost and private local-network origins; production must list exact trusted origins.
 - **401 or 403 from VerifyLens:** this is the app Bearer token, not Gemini. Leave the optional browser app-token field blank to use the local default, or enter the same value as `API_KEY_SECRET` if you changed it.
 - **Provider key missing:** check that `GEMINI_API_KEY` or `GROQ_API_KEY` is set in root `.env`, then restart the backend. `/api/v1/config` reports provider names only.
 - **Embedding/indexing error:** Gemini credentials are required for embeddings. Confirm the Gemini key and `EMBEDDING_MODEL` are valid and that outbound HTTPS is available.
@@ -281,6 +287,8 @@ The frontend CI checks are ESLint, TypeScript, and a Next.js production build. `
 - **Research timeout/provider failure:** check provider credentials and limits, reduce the question scope, and inspect backend logs using the request ID returned in the response headers.
 
 ## Deployment and boundaries
+
+For the Vercel frontend and Render API setup, follow [DEPLOYMENT.md](DEPLOYMENT.md). The frontend project root is `frontend`; the Render Blueprint is `render.yaml`.
 
 The tagged deployment workflow builds and pushes immutable GHCR images. Environment-specific database migration and service rollout steps still need to be connected to the target hosting environment. `deploy/nginx.conf` shows TLS termination mount points and SSE proxy settings; replace its example hostname and mount real certificates.
 

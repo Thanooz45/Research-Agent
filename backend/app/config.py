@@ -27,9 +27,16 @@ class Settings(BaseSettings):
     max_graph_retries: int = 1
     max_upload_mb: int = 25
     max_document_chunks: int = 5000
+    full_context_token_budget: int = 32000
+    max_retrieval_chunks: int = 12
     request_timeout_seconds: int = 90
+    provider_timeout_seconds: int = 20
     chat_rate_limit_per_minute: int = 30
     upload_rate_limit_per_minute: int = 10
+    tavily_api_key: str = ""
+    deep_research_max_searches: int = 6
+    deep_research_max_seconds: int = 120
+    deep_research_max_tokens: int = 40000
 
     @field_validator("max_graph_retries")
     @classmethod
@@ -38,7 +45,13 @@ class Settings(BaseSettings):
             raise ValueError("MAX_GRAPH_RETRIES must be between 0 and 3")
         return value
 
-    @field_validator("max_upload_mb","max_document_chunks","request_timeout_seconds","mcp_cache_ttl_seconds")
+    @field_validator(
+        "max_upload_mb",
+        "max_document_chunks",
+        "request_timeout_seconds",
+        "provider_timeout_seconds",
+        "mcp_cache_ttl_seconds",
+    )
     @classmethod
     def positive_limits(cls,value:int)->int:
         if value<1: raise ValueError("Resource limits must be positive")
