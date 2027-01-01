@@ -8,7 +8,7 @@ Commit the project to a GitHub repository. Keep `.env` out of Git and use the ch
 
 ## 2. Deploy the API to Render
 
-1. In Render, create a **Blueprint** from the GitHub repository. Render reads the root `render.yaml` and creates the API service.
+1. In Render, create a **Blueprint** from the GitHub repository. Render reads the root `render.yaml` and creates the API service. The Docker container listens on Render's `PORT` value and falls back to port `8000` for local use.
 2. Provide `DATABASE_URL` from a PostgreSQL database with the `vector` extension available. The API runs its migrations at startup, so the database role must be able to create the extension and tables.
 3. Provide `REDIS_URL` using a Redis TCP connection string (for Upstash, use the TCP connection string, not the REST URL/token pair).
 4. Add the Gemini API key. Gemini is required for document embeddings. Add a Groq key if you want generation fallback.
