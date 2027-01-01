@@ -2,6 +2,10 @@
 
 VerifyLens is a conversational AI workspace with two modes: general chat for natural back-and-forth, and evidence-grounded research when you select a source collection. Research replies include a claim ledger with verdicts and citations.
 
+**Live app:** [airesearchagent-dun.vercel.app](https://airesearchagent-dun.vercel.app/)
+
+**API health:** [health check](https://research-agent-cun7.onrender.com/healthz) · [readiness check](https://research-agent-cun7.onrender.com/readyz)
+
 The app includes a React + Vite web client, a FastAPI API, a PostgreSQL database with pgvector, Redis, Gemini embeddings, Gemini/Groq generation, and an optional read-only MCP search integration.
 
 ## What you can do
@@ -277,7 +281,7 @@ The frontend CI checks are TypeScript and a Vite production build. `evals/run_ev
 ## Troubleshooting
 
 - **Browser says Backend offline:** check <http://localhost:8000/readyz>, then confirm `VITE_API_BASE_URL` points to the backend and restart both dev servers after editing `.env`. Development CORS allows localhost and private local-network origins; production must list exact trusted origins.
-- **401 or 403 from VerifyLens:** this is the app Bearer token, not Gemini. Leave the optional browser app-token field blank to use the local default, or enter the same value as `API_KEY_SECRET` if you changed it.
+- **401 or 403 from VerifyLens:** sign in or create a workspace account. The optional API-token sign-in is for service clients and uses `API_KEY_SECRET` or a key configured in `API_KEYS_JSON`; it is separate from Gemini and Groq credentials.
 - **Provider key missing:** check that `GEMINI_API_KEY` or `GROQ_API_KEY` is set in root `.env`, then restart the backend. `/api/v1/config` reports provider names only.
 - **Embedding/indexing error:** Gemini credentials are required for embeddings. Confirm the Gemini key and `EMBEDDING_MODEL` are valid and that outbound HTTPS is available.
 - **PostgreSQL/Redis readiness failure:** verify both connection URLs and credentials. For Upstash, use the TCP URL (usually `rediss://`), not the REST URL/token pair.
@@ -288,9 +292,46 @@ The frontend CI checks are TypeScript and a Vite production build. `evals/run_ev
 
 ## Deployment and boundaries
 
-For the Vercel frontend and Render API setup, follow [DEPLOYMENT.md](DEPLOYMENT.md). The frontend project root is `frontend`; the Render Blueprint is `render.yaml`.
+### Live deployment
 
-The tagged deployment workflow builds and pushes immutable GHCR images. Environment-specific database migration and service rollout steps still need to be connected to the target hosting environment. `deploy/nginx.conf` shows TLS termination mount points and SSE proxy settings; replace its example hostname and mount real certificates.
+- **Frontend:** [https://airesearchagent-dun.vercel.app](https://airesearchagent-dun.vercel.app)
+- **API:** [https://research-agent-cun7.onrender.com](https://research-agent-cun7.onrender.com)
+- **Health:** [`/healthz`](https://research-agent-cun7.onrender.com/healthz) checks that the API process is running. [`/readyz`](https://research-agent-cun7.onrender.com/readyz) checks PostgreSQL and Redis.
+
+### Deployment configuration
+
+The frontend is deployed on Vercel from the `frontend` root directory using the Vite preset, `npm run build`, and `dist` output. Set this Vercel environment variable for Production and Preview:
+
+```env
+VITE_API_BASE_URL=https://research-agent-cun7.onrender.com
+```
+
+The API is deployed on Render as a Docker web service from the `backend` root directory, with `./Dockerfile` as its Dockerfile path. Configure these values in Render's Environment settings:
+
+| Variable | Production value |
+| --- | --- |
+| `APP_ENV` | `production` |
+| `LOG_LEVEL` | `INFO` |
+| `DATABASE_URL` | Hosted PostgreSQL connection URL; database must support `pgvector` |
+| `REDIS_URL` | Hosted Redis TCP URL (not a REST URL) |
+| `API_KEY_SECRET` | Unique secret of at least 32 characters; keep stable and private |
+| `API_KEYS_JSON` | `{}` |
+| `CORS_ORIGINS` | `https://airesearchagent-dun.vercel.app` |
+| `GEMINI_API_KEY` | Your Gemini API key; required for embeddings |
+| `GEMINI_MODEL` | `gemini-4-hydrogen` |
+| `GROQ_API_KEY` | Optional Groq API key |
+| `GROQ_MODEL` | `openai/gpt-oss-120b` |
+| `EMBEDDING_MODEL` | `gemini-embedding-001` |
+| `MAX_GRAPH_RETRIES` | `1` |
+| `MAX_UPLOAD_MB` | `25` |
+| `REQUEST_TIMEOUT_SECONDS` | `90` |
+| `PROVIDER_TIMEOUT_SECONDS` | `20` |
+
+Render can provide `API_KEY_SECRET` as a generated secret. Never copy database credentials, Redis credentials, provider keys, or the API secret into Vercel or the browser. `VITE_API_BASE_URL` is public frontend configuration, so it belongs in Vercel. Local development values belong in the root `.env`; `.env` is gitignored.
+
+For a step-by-step setup, see [DEPLOYMENT.md](DEPLOYMENT.md). The root [render.yaml](render.yaml) defines the Render service and its environment variable defaults.
+
+The tagged GitHub Actions workflow builds and pushes immutable GHCR images. It does not deploy those images to the current Render and Vercel services. Render and Vercel deploy from the GitHub repository. `deploy/nginx.conf` is for a separate self-hosted deployment with TLS termination and SSE proxy settings.
 
 The API currently uses a static application credential plus optional key-to-tenant mappings. Production deployments should put credential issuance and rotation behind an identity system, inject secrets through the hosting platform, use explicit CORS origins, enable TLS, and restrict MCP tools to trusted read-only endpoints.
 
